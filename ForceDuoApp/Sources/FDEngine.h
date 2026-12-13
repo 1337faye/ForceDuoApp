@@ -35,6 +35,20 @@ extern NSErrorDomain const FDErrorDomain;
 /// Read-only: copies the active store into Documents/Diagnostics with a layout report.
 - (nullable NSString *)exportDiagnostics:(NSError **)error;
 
+/// Lowest SDK each bundle ID had in the backups under Documents/Backups, limited to backups in
+/// which the app has the given bundle container UUID (bundleID -> container UUID).
+- (NSDictionary<NSString *, NSArray<NSNumber *> *> *)backupSDKsForContainers:(NSDictionary<NSString *, NSString *> *)containers;
+/// Names and sizes of the backups, to notice when there is something new to scan.
+- (NSString *)backupSignature;
+
+/// Experimental, no restart: makes lsd save, exit and load the cache from disk again while the
+/// patched file is locked against lsd's own save. SpringBoard still has to be restarted afterwards.
+/// Returns a short report, or nil with an error when the running lsd could not be replaced.
+- (nullable NSString *)reloadLaunchServices:(NSError **)error;
+
+/// YES in developer builds (FD_VERBOSE): readable logs and diagnostics are available.
+@property (class, nonatomic, readonly) BOOL verbose;
+
 + (NSString *)deviceModel;
 @end
 

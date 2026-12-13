@@ -8,27 +8,40 @@
 
 /* Begin PBXBuildFile section */
 		168E90E5A631CD12558A657F /* App.swift in Sources */ = {isa = PBXBuildFile; fileRef = 88764FB6C11B99D99669581C /* App.swift */; };
+		32A9B9FD8EF14481D617054E /* respring.html in Resources */ = {isa = PBXBuildFile; fileRef = 0B91A196B076F7979E5FA008 /* respring.html */; };
 		35BBC77998DD33928594E25B /* FDEngine.m in Sources */ = {isa = PBXBuildFile; fileRef = 426C4BC382C343A78808D514 /* FDEngine.m */; };
 		3CC3F99E787629882F5BE620 /* Model.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5BC8322A147648BF364E1B0C /* Model.swift */; };
+		562B78F9041A8B796F016369 /* Respring.m in Sources */ = {isa = PBXBuildFile; fileRef = 5A30277379C7F416F882A961 /* Respring.m */; };
 		5970F609D6BE520186DB39DE /* IconStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 83243A467A04B0BCC58F82F6 /* IconStore.swift */; };
+		6EFD81386D93545CC8BA0CC6 /* FDSandbox.m in Sources */ = {isa = PBXBuildFile; fileRef = 4708A3BD4291B95AB9853E23 /* FDSandbox.m */; };
+		9CA4613711B547671CC9820E /* FDHotdog.m in Sources */ = {isa = PBXBuildFile; fileRef = 68E211A982189A616D52000B /* FDHotdog.m */; };
 		A17C6211B26BADC98A939ABD /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 412ADC920F01D7B7E0E3CC30 /* Assets.xcassets */; };
 		B59C2AAF36FCBBAD8B6A6806 /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = D6AB775284A76A8B29D5B3F9 /* Localizable.strings */; };
 		D1F0C432267ACB5A0E756BF4 /* worse_query.m in Sources */ = {isa = PBXBuildFile; fileRef = 4F0B0EE5ADC7C778E7827D79 /* worse_query.m */; };
+		EB4F621AFF0413D44B022CA2 /* Hotd0gShim.m in Sources */ = {isa = PBXBuildFile; fileRef = BB6103AEE9E18400DF89FDA8 /* Hotd0gShim.m */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		0B91A196B076F7979E5FA008 /* respring.html */ = {isa = PBXFileReference; lastKnownFileType = text.html; path = respring.html; sourceTree = "<group>"; };
 		412ADC920F01D7B7E0E3CC30 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		426C4BC382C343A78808D514 /* FDEngine.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = FDEngine.m; sourceTree = "<group>"; };
+		4708A3BD4291B95AB9853E23 /* FDSandbox.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = FDSandbox.m; sourceTree = "<group>"; };
 		4F0B0EE5ADC7C778E7827D79 /* worse_query.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = worse_query.m; sourceTree = "<group>"; };
+		5A30277379C7F416F882A961 /* Respring.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Respring.m; sourceTree = "<group>"; };
 		5BC8322A147648BF364E1B0C /* Model.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Model.swift; sourceTree = "<group>"; };
+		68E211A982189A616D52000B /* FDHotdog.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = FDHotdog.m; sourceTree = "<group>"; };
 		6ED7E346C39F45D20E10AA83 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/Localizable.strings; sourceTree = "<group>"; };
 		7EDDA8D8C4E0DF9184582E1C /* worse_query.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = worse_query.h; sourceTree = "<group>"; };
 		83243A467A04B0BCC58F82F6 /* IconStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IconStore.swift; sourceTree = "<group>"; };
 		8678CF4A3B892F3BA09E12CF /* Bridge.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Bridge.h; sourceTree = "<group>"; };
 		88764FB6C11B99D99669581C /* App.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App.swift; sourceTree = "<group>"; };
+		A0A4398A13ECA7A87CB31EA6 /* FDLog.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = FDLog.h; sourceTree = "<group>"; };
 		B2632DB72B078BB9CCF0D1CB /* ForceDuo.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = ForceDuo.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		BB6103AEE9E18400DF89FDA8 /* Hotd0gShim.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Hotd0gShim.m; sourceTree = "<group>"; };
+		DDE74BD02C36A5FA8D7AED0D /* Hotd0gShim.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Hotd0gShim.h; sourceTree = "<group>"; };
 		F108853E19983EC463B01B22 /* vi */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = vi; path = vi.lproj/Localizable.strings; sourceTree = "<group>"; };
 		F8516B5C08A2430CFAC60D70 /* FDEngine.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = FDEngine.h; sourceTree = "<group>"; };
+		FE1F96B23D892C928C8FA553 /* FDSandbox.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = FDSandbox.h; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -48,8 +61,16 @@
 				8678CF4A3B892F3BA09E12CF /* Bridge.h */,
 				F8516B5C08A2430CFAC60D70 /* FDEngine.h */,
 				426C4BC382C343A78808D514 /* FDEngine.m */,
+				68E211A982189A616D52000B /* FDHotdog.m */,
+				A0A4398A13ECA7A87CB31EA6 /* FDLog.h */,
+				FE1F96B23D892C928C8FA553 /* FDSandbox.h */,
+				4708A3BD4291B95AB9853E23 /* FDSandbox.m */,
+				DDE74BD02C36A5FA8D7AED0D /* Hotd0gShim.h */,
+				BB6103AEE9E18400DF89FDA8 /* Hotd0gShim.m */,
 				83243A467A04B0BCC58F82F6 /* IconStore.swift */,
 				5BC8322A147648BF364E1B0C /* Model.swift */,
+				0B91A196B076F7979E5FA008 /* respring.html */,
+				5A30277379C7F416F882A961 /* Respring.m */,
 				7EDDA8D8C4E0DF9184582E1C /* worse_query.h */,
 				4F0B0EE5ADC7C778E7827D79 /* worse_query.m */,
 				D6AB775284A76A8B29D5B3F9 /* Localizable.strings */,
@@ -129,6 +150,7 @@
 			files = (
 				A17C6211B26BADC98A939ABD /* Assets.xcassets in Resources */,
 				B59C2AAF36FCBBAD8B6A6806 /* Localizable.strings in Resources */,
+				32A9B9FD8EF14481D617054E /* respring.html in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -141,8 +163,12 @@
 			files = (
 				168E90E5A631CD12558A657F /* App.swift in Sources */,
 				35BBC77998DD33928594E25B /* FDEngine.m in Sources */,
+				9CA4613711B547671CC9820E /* FDHotdog.m in Sources */,
+				6EFD81386D93545CC8BA0CC6 /* FDSandbox.m in Sources */,
+				EB4F621AFF0413D44B022CA2 /* Hotd0gShim.m in Sources */,
 				5970F609D6BE520186DB39DE /* IconStore.swift in Sources */,
 				3CC3F99E787629882F5BE620 /* Model.swift in Sources */,
+				562B78F9041A8B796F016369 /* Respring.m in Sources */,
 				D1F0C432267ACB5A0E756BF4 /* worse_query.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -233,7 +259,7 @@
 				CODE_SIGN_ENTITLEMENTS = ForceDuo.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				DEVELOPMENT_TEAM = 76QDYF5NP6;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDevelopmentRegion = en;
@@ -248,7 +274,7 @@
 					"@executable_path/Frameworks",
 				);
 				LOCALIZATION_PREFERS_STRING_CATALOGS = NO;
-				MARKETING_VERSION = 1.0;
+				MARKETING_VERSION = 2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.34306.forceDuo;
 				REGISTER_APP_GROUPS = YES;
 				SDKROOT = iphoneos;
@@ -266,7 +292,7 @@
 				CODE_SIGN_ENTITLEMENTS = ForceDuo.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				DEVELOPMENT_TEAM = 76QDYF5NP6;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDevelopmentRegion = en;
@@ -281,7 +307,7 @@
 					"@executable_path/Frameworks",
 				);
 				LOCALIZATION_PREFERS_STRING_CATALOGS = NO;
-				MARKETING_VERSION = 1.0;
+				MARKETING_VERSION = 2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.34306.forceDuo;
 				REGISTER_APP_GROUPS = YES;
 				SDKROOT = iphoneos;

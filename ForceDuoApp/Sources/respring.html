@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<!--
+  SPDX-License-Identifier: GPL-3.0-only
+  WebKit "NeoSpring" respring page: a stack of blurred, 3D-transformed layers that the render server cannot composite,
+  which restarts SpringBoard.
+  Taken from GestaltX (https://github.com/huami1314/GestaltX, GestaltX/NeoSpringView.swift, GPL-3.0), which adapted it
+  from Nouvborne/Ketamine (GPL-3.0). Original WebKit technique: neonmodder123; Swift implementation: skadz108;
+  NeoSpring project: https://github.com/rooootdev/neospring.
+-->
+<html>
+  <head><meta name="viewport" content="width=device-width,initial-scale=1"><style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000}iframe{position:fixed;inset:0;width:100%;height:100%;border:0}</style></head>
+  <body>
+    <iframe id="frame" srcdoc="" sandbox="allow-forms allow-modals allow-orientation-lock allow-pointer-lock allow-popups allow-presentation allow-scripts"></iframe>
+    <script>
+      const frame = document.getElementById('frame');
+      const payload = `
+        <html>
+          <body>
+            <script>
+              const container = document.createElement('div');
+              container.style.cssText = 'perspective: 1px; perspective-origin: 9999999% 9999999%;';
+              document.body.appendChild(container);
+
+              for (let i = 0; i < 500; i++) {
+                const layer = document.createElement('div');
+                layer.style.cssText = 'position: absolute; width: 100vw; height: 100vh; backdrop-filter: blur(100px); -webkit-backdrop-filter: blur(100px); transform: translate3d(100000px, 100000px, ' + i + 'px) rotateY(90deg);';
+                container.appendChild(layer);
+              }
+
+              setInterval(() => {
+                try {
+                  if (typeof navigator.share === 'function') {
+                    navigator.share({ title: 'R', text: 'R'.repeat(100000) }).catch(() => {});
+                  }
+                } catch (_) {}
+                const bytes = new Uint8Array(1024 * 1024 * 10);
+                crypto.getRandomValues(bytes.subarray(0, 65536));
+              }, 0);
+            <\/script>
+          </body>
+        </html>
+      `;
+      let started = false;
+      let generation = 0;
+      window.startNeoSpring = () => {
+        if (started) return false;
+        started = true;
+        const run = ++generation;
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+          if (started && generation === run) frame.srcdoc = payload;
+        }));
+        return true;
+      };
+      window.stopNeoSpring = () => {
+        started = false;
+        generation++;
+        frame.srcdoc = '';
+      };
+    </script>
+  </body>
+</html>

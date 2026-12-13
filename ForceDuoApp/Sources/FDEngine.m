@@ -1,6 +1,6 @@
 #import "FDEngine.h"
-#import "worse_query.h"
 #import "FDSandbox.h"
+#import "FDLog.h"
 #include <dlfcn.h>
 #include <mach/mach.h>
 #include <fcntl.h>
@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+#include <notify.h>
 #include <xpc/xpc.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -16,12 +17,14 @@
 NSErrorDomain const FDErrorDomain = @"ForceDuo";
 
 // LaunchServices "Bundle" record layouts (CoreServicesStore v2), keyed by record size.
-// 604 bytes: iOS 27.3. 592 bytes: iOS 27.1, verified against this Duo's store.
+// 608 bytes: iOS 27.3 beta 3 (24C5058a), verified against an iPhone 11 Pro store. 604 bytes: earlier iOS 27.3
+// betas. 592 bytes: iOS 27.1, verified against this Duo's store.
 typedef struct {
     uint32_t size;
     NSUInteger identifier, identifier2, kind, sdk, name, name2, signer, bundleName, placeholder;
 } FDLayout;
 static const FDLayout kLayouts[] = {
+    {608, 0x0c, 0x18, 0x1c, 0x48, 0x78, 0x08, 0x88, 0x148, 0x248},
     {604, 0x0c, 0x18, 0x1c, 0x48, 0x78, 0x08, 0x88, 0x144, 0x244},
     {592, 0x0c, 0x14, 0x18, 0x44, 0x74, 0x08, 0x84, 0x140, 0x23c},
 };
@@ -33,6 +36,12 @@ static const FDLayout *layoutForSize(uint32_t size) {
 static const NSUInteger kMaxStore = 64 * 1024 * 1024;
 static NSString *const kStoreDirKey = @"FDStoreDirectory";
 
+#if FD_VERBOSE
+#define fdErrorCoded(code, kind, ...) fdError(__VA_ARGS__)
+#else
+// Quiet build: the user sees what to do and a code to report, not what failed inside.
+#define fdErrorCoded(code, kind, ...) fdError([NSString stringWithFormat:(kind) == 1 ? NSLocalizedString(@"Something changed while working. Please try again (code %@).", nil) : (kind) == 2 ? NSLocalizedString(@"This could not finish without a restart. Restart the phone (code %@).", nil) : (kind) == 3 ? NSLocalizedString(@"This copy of Force Duo was signed without App Groups. Sign it again with App Groups enabled (code %@).", nil) : NSLocalizedString(@"The operation could not be completed (code %@). Please send this code to the developer.", nil), code])
+#endif
 static NSError *fdError(NSString *message) {
     return [NSError errorWithDomain:FDErrorDomain code:1 userInfo:@{NSLocalizedDescriptionKey: message}];
 }
@@ -113,11 +122,11 @@ typedef struct {
 static BOOL storeTables(NSData *store, FDTables *tables, NSMutableString *log) {
     const uint8_t *bytes = store.bytes;
     if (store.length < 0x64 || memcmp(bytes, "bdsl\x02", 5) != 0 || !(fd_u32(bytes, 20) & 0x40000000)) {
-        [log appendString:@"Header: not a v2 CoreServicesStore.\n"];
+        FDV(log, @"Header: not a v2 CoreServicesStore.\n"); FDC(log, @"pe1\n");
         return NO;
     }
     NSDictionary *catalog = fdHashTableEntries(store, 20);
-    if (!catalog) { [log appendString:@"Catalog table invalid.\n"]; return NO; }
+    if (!catalog) { FDV(log, @"Catalog table invalid.\n"); FDC(log, @"pe2\n"); return NO; }
     tables->bundles = nil;
     tables->strings = nil;
     for (NSNumber *entry in catalog.allValues) {
@@ -127,10 +136,163 @@ static BOOL storeTables(NSData *store, FDTables *tables, NSMutableString *log) {
         if ([name isEqualToString:@"<string>"]) tables->strings = fdHashTableEntries(store, unit);
     }
     if (!tables->bundles.count || !tables->strings.count) {
-        [log appendString:@"Bundle/<string> tables missing.\n"];
+        FDV(log, @"Bundle/<string> tables missing.\n"); FDC(log, @"pe3\n");
         return NO;
     }
     return YES;
+}
+
+#pragma mark - Layout discovery
+
+// Record layouts change between iOS builds. When the record size is not one of the verified
+// layouts, the field offsets are worked out from the records themselves: every user app has a
+// placeholder path, a bundle name, the identifier twice and two version triples (SDK >= minimum OS).
+static const NSUInteger kNoField = NSUIntegerMax;
+static FDLayout gDiscovered[4];
+static int gDiscoveredCount;
+
+static BOOL fdLooksLikeIdentifier(NSString *text) {
+    return text.length >= 3 && [text containsString:@"."] && ![text containsString:@" "] &&
+           ![text containsString:@"/"];
+}
+
+static NSUInteger fdBest(const NSUInteger *counts, NSUInteger fields, NSUInteger minimum) {
+    NSUInteger best = kNoField, top = 0;
+    for (NSUInteger f = 0; f < fields; ++f) if (counts[f] > top) { top = counts[f]; best = f; }
+    return top >= minimum ? best * 4 : kNoField;
+}
+
+static const FDLayout *discoverLayout(NSData *store, FDTables *tables, uint32_t size, NSMutableString *log) {
+    for (int i = 0; i < gDiscoveredCount; ++i)
+        if (gDiscovered[i].size == size) return gDiscovered[i].placeholder == kNoField ? NULL : &gDiscovered[i];
+    if (size < 0x100 || size > 4096 || (size & 3) || gDiscoveredCount >= 4) return NULL;
+    const uint8_t *bytes = store.bytes;
+    NSUInteger fields = size / 4;
+    NSMutableArray<NSNumber *> *bodies = [NSMutableArray array];
+    for (NSNumber *entry in tables->bundles.allValues) {
+        NSUInteger unit = entry.unsignedIntegerValue;
+        if (fd_u32(bytes, unit + 4) == size && unit + 8 + size <= store.length) [bodies addObject:@(unit + 8)];
+    }
+    NSUInteger *counts = calloc(fields * 4, sizeof(NSUInteger));
+    NSUInteger *holder = counts, *apps = counts + fields, *signers = counts + 2 * fields, *idents = counts + 3 * fields;
+    FDLayout L = { .size = size };
+    const FDLayout *result = NULL;
+    NSMutableArray<NSNumber *> *users = [NSMutableArray array];
+    NSUInteger holderOffset = kNoField;
+    do {
+        for (NSNumber *body in bodies)
+            for (NSUInteger f = 0; f < fields; ++f)
+                if ([fdRecordText(store, tables->strings, body.unsignedIntegerValue, f * 4) hasSuffix:@"/SerializedPlaceholder.ipa"]) holder[f]++;
+        L.placeholder = holderOffset = fdBest(holder, fields, 3);
+        if (L.placeholder == kNoField) break;
+        for (NSNumber *body in bodies)
+            if ([fdRecordText(store, tables->strings, body.unsignedIntegerValue, L.placeholder) hasSuffix:@"/SerializedPlaceholder.ipa"]) [users addObject:body];
+        NSUInteger n = users.count, most = n - n / 10;
+        NSMutableArray<NSMutableSet *> *distinct = [NSMutableArray array];
+        for (NSUInteger f = 0; f < fields; ++f) [distinct addObject:[NSMutableSet set]];
+        for (NSNumber *body in users) {
+            for (NSUInteger f = 0; f < fields; ++f) {
+                NSString *text = fdRecordText(store, tables->strings, body.unsignedIntegerValue, f * 4);
+                if (!text.length) continue;
+                if ([text hasSuffix:@".app"] && ![text containsString:@"/"]) apps[f]++;
+                if ([text isEqualToString:@"Apple iPhone OS Application Signing"]) signers[f]++;
+                if (fdLooksLikeIdentifier(text)) { idents[f]++; [distinct[f] addObject:text]; }
+            }
+        }
+        L.bundleName = fdBest(apps, fields, most);
+        L.signer = fdBest(signers, fields, 1);
+        if (L.bundleName == kNoField) break;
+        // Identifier: first field that is a distinct identifier in (nearly) every record, and its twin.
+        L.identifier = L.identifier2 = kNoField;
+        for (NSUInteger f = 0; f < fields && L.identifier == kNoField; ++f)
+            if (idents[f] >= most && distinct[f].count + 1 >= idents[f]) L.identifier = f * 4;
+        if (L.identifier == kNoField) break;
+        // The twin is followed by the record kind (2 for an app). Other copies of the identifier may sit in
+        // between, and a few records (placeholders) differ, so neither "first match" nor "every record" works.
+        for (NSUInteger f = L.identifier / 4 + 1; f + 1 < fields && L.identifier2 == kNoField; ++f) {
+            NSUInteger same = 0;
+            for (NSNumber *body in users)
+                if (fd_u32(bytes, body.unsignedIntegerValue + f * 4) == fd_u32(bytes, body.unsignedIntegerValue + L.identifier) &&
+                    fd_u32(bytes, body.unsignedIntegerValue + f * 4 + 4) == 2) same++;
+            if (same >= most) L.identifier2 = f * 4;
+        }
+        if (L.identifier2 == kNoField || L.identifier2 + 8 > size) break;
+        L.kind = L.identifier2 + 4;
+        // Version triples: three 64-bit numbers that look like an OS version in every record.
+        NSMutableArray<NSNumber *> *triples = [NSMutableArray array];
+        for (NSUInteger offset = 0; offset + 24 <= size; offset += 4) {
+            NSUInteger plausible = 0;
+            for (NSNumber *body in users) {
+                uint64_t v[3];
+                memcpy(v, bytes + body.unsignedIntegerValue + offset, sizeof(v));
+                if (v[0] >= 8 && v[0] <= 60 && v[1] <= 30 && v[2] <= 30) plausible++;
+            }
+            if (plausible >= n - n / 20) [triples addObject:@(offset)];
+        }
+        FDC(log, @"tr=%@\n", [triples componentsJoinedByString:@","]);
+        // The SDK is the triple that is never below any of the others (an app's SDK >= its minimum OS).
+        L.sdk = kNoField;
+        for (NSNumber *candidate in triples) {
+            BOOL top = YES, differs = triples.count == 1;
+            for (NSNumber *other in triples) {
+                if (other == candidate) continue;
+                NSUInteger below = 0;      // a few records may have been set below their minimum OS by hand
+                for (NSNumber *body in users) {
+                    uint64_t a[3], b[3];
+                    memcpy(a, bytes + body.unsignedIntegerValue + candidate.unsignedIntegerValue, sizeof(a));
+                    memcpy(b, bytes + body.unsignedIntegerValue + other.unsignedIntegerValue, sizeof(b));
+                    uint64_t x = a[0] * 10000 + a[1] * 100 + a[2], y = b[0] * 10000 + b[1] * 100 + b[2];
+                    if (x < y) below++;
+                    if (x > y) differs = YES;
+                }
+                if (below > n / 10) top = NO;
+            }
+            if (top && differs) {
+                if (L.sdk != kNoField) { L.sdk = kNoField; break; }   // two equally good answers: refuse
+                L.sdk = candidate.unsignedIntegerValue;
+            }
+        }
+        if (L.sdk == kNoField) break;
+        // Our own record: confirms the identifier field and the SDK, and finds the display-name fields.
+        NSString *ownID = NSBundle.mainBundle.bundleIdentifier;
+        NSString *ownName = NSBundle.mainBundle.infoDictionary[@"CFBundleDisplayName"] ?: NSBundle.mainBundle.infoDictionary[@"CFBundleName"];
+        NSArray<NSString *> *ownSDK = [NSBundle.mainBundle.infoDictionary[@"DTPlatformVersion"] componentsSeparatedByString:@"."];
+        L.name = L.name2 = kNoField;
+        // A discovered layout is only used when our own record proves the SDK field: nothing is
+        // ever written through an offset that was merely guessed.
+        BOOL contradicted = NO, confirmed = NO;
+        for (NSNumber *body in users) {
+            if (![fdRecordText(store, tables->strings, body.unsignedIntegerValue, L.identifier) isEqualToString:ownID]) continue;
+            uint64_t v[3];
+            memcpy(v, bytes + body.unsignedIntegerValue + L.sdk, sizeof(v));
+            if (ownSDK.count < 2) continue;
+            if (v[0] != (uint64_t)ownSDK[0].integerValue || v[1] != (uint64_t)ownSDK[1].integerValue) contradicted = YES;
+            else confirmed = YES;
+            for (NSUInteger f = 0; f < fields && ownName.length; ++f) {
+                if (![fdRecordText(store, tables->strings, body.unsignedIntegerValue, f * 4) isEqualToString:ownName]) continue;
+                if (L.name2 == kNoField) L.name2 = f * 4; else if (L.name == kNoField) L.name = f * 4;
+            }
+        }
+        if (contradicted || !confirmed) { FDC(log, @"own=%d\n", contradicted ? 0 : -1); break; }
+        if (L.name == kNoField) L.name = L.name2;
+        gDiscovered[gDiscoveredCount] = L;
+        result = &gDiscovered[gDiscoveredCount++];
+    } while (0);
+    free(counts);
+    if (!result) {      // remembered as a failure (for this run only)
+        FDLayout failed = L;
+        failed.placeholder = kNoField;
+        gDiscovered[gDiscoveredCount++] = failed;
+    }
+    FDC(log, @"cal=%u,%lu:%lx,%lx,%lx,%lx,%lx,%lx,%lx,%lx,%lx,%d\n", size, (unsigned long)users.count,
+        (unsigned long)L.identifier, (unsigned long)L.identifier2, (unsigned long)L.kind, (unsigned long)L.sdk,
+        (unsigned long)L.name, (unsigned long)L.name2, (unsigned long)L.signer, (unsigned long)L.bundleName,
+        (unsigned long)(users.count ? holderOffset : kNoField), result != NULL);
+    return result;
+}
+
+static NSString *fdField(NSData *store, NSDictionary *strings, NSUInteger body, NSUInteger field) {
+    return field == kNoField ? nil : fdRecordText(store, strings, body, field);
 }
 
 static NSArray<FDAppRecord *> *parseApps(NSData *store, NSMutableString *log) {
@@ -145,6 +307,10 @@ static NSArray<FDAppRecord *> *parseApps(NSData *store, NSMutableString *log) {
         uint32_t size = fd_u32(bytes, unit + 4);
         [sizes addObject:@(size)];
         const FDLayout *L = layoutForSize(size);
+#if FD_VERBOSE
+        if ([FDArguments() containsObject:@"--fd-calibrate"]) L = NULL;   // test the discovery on a known layout
+#endif
+        if (!L) L = discoverLayout(store, &tables, size, log);
         if (!L) continue;
         NSUInteger body = unit + 8;
         uint32_t key = fd_u32(bytes, body + L->identifier);
@@ -159,7 +325,7 @@ static NSArray<FDAppRecord *> *parseApps(NSData *store, NSMutableString *log) {
             ![parent.stringByDeletingLastPathComponent isEqualToString:@"/private/var/containers/Bundle/Application"] ||
             ![[NSUUID alloc] initWithUUIDString:parent.lastPathComponent]) continue;
         if ([seen containsObject:identifier]) {
-            [log appendFormat:@"Duplicate record for %@; refusing ambiguous store.\n", identifier];
+            FDV(log, @"Duplicate record for %@; refusing ambiguous store.\n", identifier); FDC(log, @"pe4\n");
             return nil;
         }
         [seen addObject:identifier];
@@ -167,16 +333,16 @@ static NSArray<FDAppRecord *> *parseApps(NSData *store, NSMutableString *log) {
         uint64_t sdk[3];
         memcpy(sdk, bytes + offset, sizeof(sdk));
         if (sdk[0] > 99 || sdk[1] > 99 || sdk[2] > 99) {
-            [log appendFormat:@"Implausible SDK for %@ (%llu.%llu.%llu); layout mismatch.\n", identifier, sdk[0], sdk[1], sdk[2]];
+            FDV(log, @"Implausible SDK for %@ (%llu.%llu.%llu); layout mismatch.\n", identifier, sdk[0], sdk[1], sdk[2]); FDC(log, @"pe5\n");
             return nil;
         }
-        NSString *name = fdRecordText(store, tables.strings, body, L->name);
-        if (!name.length) name = fdRecordText(store, tables.strings, body, L->name2);
+        NSString *name = fdField(store, tables.strings, body, L->name);
+        if (!name.length) name = fdField(store, tables.strings, body, L->name2);
         if (!name.length) name = [bundleName stringByDeletingPathExtension];
         FDAppRecord *app = [FDAppRecord new];
         app.bundleID = identifier;
         app.name = name.length ? name : identifier;
-        app.signer = fdRecordText(store, tables.strings, body, L->signer) ?: @"";
+        app.signer = fdField(store, tables.strings, body, L->signer) ?: @"";
         app.containerUUID = parent.lastPathComponent;
         app.bundleName = bundleName;
         app.sdkOffset = offset;
@@ -185,9 +351,9 @@ static NSArray<FDAppRecord *> *parseApps(NSData *store, NSMutableString *log) {
         app.sdkPatch = (NSInteger)sdk[2];
         [apps addObject:app];
     }
-    [log appendFormat:@"Bundle units: %lu, record sizes: ", (unsigned long)tables.bundles.count];
-    for (NSNumber *size in sizes) [log appendFormat:@"%@×%lu ", size, (unsigned long)[sizes countForObject:size]];
-    [log appendFormat:@"\nUser apps parsed: %lu\n", (unsigned long)apps.count];
+    FDC(log, @"p=%lu,%lu", (unsigned long)tables.bundles.count, (unsigned long)apps.count);
+    for (NSNumber *size in sizes) FDC(log, @",%@x%lu", size, (unsigned long)[sizes countForObject:size]);
+    FDC(log, @"\n");
     return [apps sortedArrayUsingComparator:^NSComparisonResult(FDAppRecord *a, FDAppRecord *b) {
         return [a.name localizedCaseInsensitiveCompare:b.name];
     }];
@@ -229,9 +395,18 @@ static BOOL isActiveStoreName(NSString *name) {
 }
 
 static NSString *documentsPath(NSString *sub) {
-    NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
-    if (sub) path = [path stringByAppendingPathComponent:sub];
-    [NSFileManager.defaultManager createDirectoryAtPath:path withIntermediateDirectories:YES attributes:nil error:nil];
+    // Working copies and backups live in Application Support: Documents is visible in the Files app.
+    NSFileManager *files = NSFileManager.defaultManager;
+    NSString *path = [NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject
+        stringByAppendingPathComponent:@"State"];
+    [files createDirectoryAtPath:path withIntermediateDirectories:YES attributes:nil error:nil];
+    if (sub) {
+        path = [path stringByAppendingPathComponent:sub];
+        NSString *old = [[NSHomeDirectory() stringByAppendingPathComponent:@"Documents"] stringByAppendingPathComponent:sub];
+        if (![files fileExistsAtPath:path] && [files fileExistsAtPath:old]) [files moveItemAtPath:old toPath:path error:nil];
+        else if ([files fileExistsAtPath:old]) [files removeItemAtPath:old error:nil];   // older versions kept these in Documents
+    }
+    [files createDirectoryAtPath:path withIntermediateDirectories:YES attributes:nil error:nil];
     return path;
 }
 
@@ -307,9 +482,10 @@ static NSArray<NSString *> *inodeScanStoreDirectories(NSMutableString *log, FDSc
         [dirs addObject:match.stringByDeletingLastPathComponent];
     }
     if (dirs.count) *outcome = FDScanFound;
-    [log appendFormat:@"Inode scan down from %llu (probe inode %llu) to %llu in %.2fs: %lu directories%@.\n",
+    FDV(log, @"Inode scan down from %llu (probe inode %llu) to %llu in %.2fs: %lu directories%@.\n",
         start, top, inode, NSProcessInfo.processInfo.systemUptime - began, (unsigned long)dirs.count,
-        *outcome == FDScanTimedOut ? @", timed out" : @""];
+        *outcome == FDScanTimedOut ? @", timed out" : @"");
+    FDC(log, @"n=%d,%lu,%.1f\n", (int)*outcome, (unsigned long)dirs.count, NSProcessInfo.processInfo.systemUptime - began);
     return dirs.array;
 }
 
@@ -341,7 +517,7 @@ static NSArray<NSString *> *mappedStoreDirectories(NSMutableString *log) {
         }
         address += size;
     }
-    [log appendFormat:@"Mapped csstore directories: %lu\n", (unsigned long)dirs.count];
+    FDC(log, @"m=%lu\n", (unsigned long)dirs.count);
     return dirs.array;
 }
 
@@ -355,7 +531,7 @@ static NSArray<NSString *> *mappedStoreDirectories(NSMutableString *log) {
 - (void)close {
     if (self.dir >= 0) close(self.dir);
     self.dir = -1;
-    worse_query_release(self.token);
+    FDReleaseGrant(self.token);
     self.token = -1;
 }
 - (NSString *)storePath { return [self.directory stringByAppendingPathComponent:self.storeName]; }
@@ -400,12 +576,12 @@ static NSArray<NSString *> *mappedStoreDirectories(NSMutableString *log) {
 - (FDAccess *)accessDirectory:(NSString *)directory quiet:(BOOL)quiet {
     NSString *method = nil;
     int64_t token = FDGrantAccess(directory, &method);
-    if (!quiet) [_log appendFormat:@"  %@ → token %lld (%@)\n", directory, token, method];
+    if (!quiet) { FDV(_log, @"  %@ → token %lld\n", directory, token); FDC(_log, @"a=%d,%@\n", token < 0 ? (int)token : 1, method); }
     if (token < 0) return nil;
     int dir = open(directory.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dir < 0) {
-        if (!quiet) [_log appendFormat:@"    open dir errno %d\n", errno];
-        worse_query_release(token);
+        if (!quiet) FDC(_log, @"ad=%d\n", errno);
+        FDReleaseGrant(token);
         return nil;
     }
     NSArray *names = [NSFileManager.defaultManager contentsOfDirectoryAtPath:directory error:nil];
@@ -415,7 +591,7 @@ static NSArray<NSString *> *mappedStoreDirectories(NSMutableString *log) {
         if (!isActiveStoreName(name)) continue;
         struct stat st;
         if (fstatat(dir, name.fileSystemRepresentation, &st, AT_SYMLINK_NOFOLLOW) || !S_ISREG(st.st_mode)) continue;
-        [_log appendFormat:@"    found %@ (%lld bytes)\n", name, (long long)st.st_size];
+        FDV(_log, @"    found %@\n", name); FDC(_log, @"sf=%lld\n", (long long)st.st_size);
         if (!best || st.st_mtimespec.tv_sec > bestTime.tv_sec) {
             best = name;
             bestTime = st.st_mtimespec;
@@ -423,7 +599,7 @@ static NSArray<NSString *> *mappedStoreDirectories(NSMutableString *log) {
     }
     if (!best) {
         close(dir);
-        worse_query_release(token);
+        FDReleaseGrant(token);
         return nil;
     }
     FDAccess *access = [FDAccess new];
@@ -435,18 +611,15 @@ static NSArray<NSString *> *mappedStoreDirectories(NSMutableString *log) {
 }
 
 - (FDAccess *)openStoreAccess:(NSError **)error {
-    [_log appendFormat:@"App Groups entitled: %@ → using %@\n",
-        [FDEntitledAppGroups() componentsJoinedByString:@", "] ?: @"-", FDResolvedAppGroup() ?: @"(none)"];
-    if (!FDResolvedAppGroup()) {
-        if (error) *error = fdError(NSLocalizedString(@"This copy of Force Duo was signed without an App Group, so it cannot reach the LaunchServices cache. Re-sign it with App Groups enabled (AltStore/SideStore do this automatically; in Sideloadly keep the app's entitlements).", nil));
-        return nil;
-    }
+    FDV(_log, @"App Groups entitled: %@ → using %@\n",
+        [FDEntitledAppGroups() componentsJoinedByString:@", "] ?: @"-", FDResolvedAppGroup() ?: @"(none)");
+    FDC(_log, @"g=%d\n", FDResolvedAppGroup() != nil);
     NSMutableOrderedSet<NSString *> *candidates = [NSMutableOrderedSet orderedSet];
     NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:kStoreDirKey];
     if (saved) [candidates addObject:saved];
     for (NSNumber *kind in @[@12, @10]) {
         NSString *path = lsdContainerCaches(kind.unsignedLongLongValue);
-        [_log appendFormat:@"lsd container class %@: %@\n", kind, path ?: @"-"];
+        FDV(_log, @"lsd container class %@: %@\n", kind, path ?: @"-"); FDC(_log, @"c%@=%d\n", kind, path != nil);
         if (path) [candidates addObject:path];
     }
     [candidates addObjectsFromArray:@[@"/private/var/containers/Data/System/com.apple.lsd/Library/Caches",
@@ -466,17 +639,31 @@ static NSArray<NSString *> *mappedStoreDirectories(NSMutableString *log) {
         int64_t token = FDGrantAccess(root, NULL);
         NSError *listError = nil;
         NSArray<NSString *> *names = [NSFileManager.defaultManager contentsOfDirectoryAtPath:root error:&listError];
-        worse_query_release(token);
-        [_log appendFormat:@"Root %@: token %lld, %lu entries, error %ld\n", root, token,
-            (unsigned long)names.count, (long)listError.code];
+        FDReleaseGrant(token);
+        FDV(_log, @"Root %@: token %lld\n", root, token);
+        FDC(_log, @"r=%d,%lu,%ld\n", token < 0 ? (int)token : 1, (unsigned long)names.count, (long)listError.code);
+        // Old or foreign containers can hold a copy of the store too: take the one lsd wrote last.
+        FDAccess *newest = nil;
+        struct timespec newestTime = {0};
         for (NSString *name in names) {
             if (![[NSUUID alloc] initWithUUIDString:name] && ![name hasPrefix:@"com.apple.lsd"]) continue;
             NSString *directory = [[root stringByAppendingPathComponent:name] stringByAppendingPathComponent:@"Library/Caches"];
             if ([candidates containsObject:directory]) continue;
             [candidates addObject:directory];
             FDAccess *access = [self accessDirectory:directory quiet:YES];
-            if (access) return [self rememberAccess:access];
+            if (!access) continue;
+            struct stat st;
+            if (fstatat(access.dir, access.storeName.fileSystemRepresentation, &st, AT_SYMLINK_NOFOLLOW) != 0) { [access close]; continue; }
+            FDV(_log, @"  store in %@ (modified %ld)\n", name, (long)st.st_mtimespec.tv_sec);
+            if (!newest || st.st_mtimespec.tv_sec > newestTime.tv_sec) {
+                [newest close];
+                newest = access;
+                newestTime = st.st_mtimespec;
+            } else {
+                [access close];
+            }
         }
+        if (newest) return [self rememberAccess:newest];
     }
     FDScanOutcome outcome;
     NSArray<NSString *> *scanned = inodeScanStoreDirectories(_log, &outcome);
@@ -486,36 +673,41 @@ static NSArray<NSString *> *mappedStoreDirectories(NSMutableString *log) {
         if (access) return [self rememberAccess:access];
         [denied addObject:directory];
     }
+#if FD_VERBOSE
     NSString *message;
     if (denied.count) {
         message = [NSString stringWithFormat:NSLocalizedString(@"Found the LaunchServices cache but iOS refused access to it (%@).", nil),
-                   denied.firstObject];
+                   FDTEXT(denied.firstObject, @"-")];
     } else if (outcome == FDScanTimedOut) {
         message = NSLocalizedString(@"Could not locate the LaunchServices cache: the search timed out before reaching it.", nil);
     } else {
         message = NSLocalizedString(@"Could not locate the LaunchServices cache on this device.", nil);
     }
     if (error) *error = fdError(message);
+#else
+    if (error) *error = fdErrorCoded(denied.count ? @"E01a" : outcome == FDScanTimedOut ? @"E01b" : @"E01c", 0, nil);
+#endif
     return nil;
 }
 
 - (FDAccess *)rememberAccess:(FDAccess *)access {
     [NSUserDefaults.standardUserDefaults setObject:access.directory forKey:kStoreDirKey];
     _storePath = access.storePath;
-    [_log appendFormat:@"Using store %@\n", _storePath];
+    FDV(_log, @"Using store %@\n", _storePath); FDC(_log, @"u=1\n");
     return access;
 }
 
 - (NSData *)readStore:(FDAccess *)access stat:(struct stat *)st error:(NSError **)error {
     int fd = openat(access.dir, access.storeName.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
-        if (error) *error = fdError([NSString stringWithFormat:NSLocalizedString(@"Could not read the cache (errno %d).", nil), errno]);
+        FDC(_log, @"ro=%d\n", errno);
+        if (error) *error = fdErrorCoded(@"E02", 0, [NSString stringWithFormat:NSLocalizedString(@"Could not read the cache (errno %d).", nil), errno]);
         return nil;
     }
     NSData *data = nil;
     if (!fstat(fd, st) && S_ISREG(st->st_mode)) data = readAll(fd, kMaxStore);
     close(fd);
-    if (data.length < 0x64 && error) *error = fdError(NSLocalizedString(@"The cache is empty or too large.", nil));
+    if (data.length < 0x64 && error) *error = fdErrorCoded(@"E03", 0, NSLocalizedString(@"The cache is empty or too large.", nil));
     return data.length >= 0x64 ? data : nil;
 }
 
@@ -526,15 +718,16 @@ static NSArray<NSString *> *mappedStoreDirectories(NSMutableString *log) {
         [_log appendFormat:@"iOS %@, %@\n", NSProcessInfo.processInfo.operatingSystemVersionString, FDEngine.deviceModel];
         FDAccess *access = [self openStoreAccess:error];
         if (!access) return nil;
+        fdClearStaleLock(access.dir, access.storeName, _log);
         struct stat st;
         NSData *store = [self readStore:access stat:&st error:error];
         BOOL valid = store && fdStoreOpens(access.storePath, NULL);
         [access close];
         if (!store) return nil;
-        if (!valid) [_log appendString:@"Warning: CoreServicesStore did not open the live file.\n"];
+        if (!valid) { FDV(_log, @"Warning: CoreServicesStore did not open the live file.\n"); FDC(_log, @"sv=0\n"); }
         NSArray *apps = parseApps(store, _log);
         if (!apps || apps.count < 3) {
-            if (error) *error = fdError(NSLocalizedString(@"The cache format does not match a verified layout. Nothing was changed.", nil));
+            if (error) *error = fdErrorCoded(@"E04", 0, NSLocalizedString(@"The cache format does not match a verified layout. Nothing was changed.", nil));
             return nil;
         }
         return apps;
@@ -561,12 +754,12 @@ static BOOL validTriple(NSArray *v) {
         NSData *original = [self readStore:access stat:&before error:error];
         if (!original) return nil;
         if (!fdStoreOpens(access.storePath, NULL)) {
-            if (error) *error = fdError(NSLocalizedString(@"The current cache failed the CoreServicesStore check. Nothing written.", nil));
+            if (error) *error = fdErrorCoded(@"E05", 0, NSLocalizedString(@"The current cache failed the CoreServicesStore check. Nothing written.", nil));
             return nil;
         }
         NSArray<FDAppRecord *> *apps = parseApps(original, _log);
         if (!apps) {
-            if (error) *error = fdError(NSLocalizedString(@"The cache format does not match. Nothing written.", nil));
+            if (error) *error = fdErrorCoded(@"E06", 0, NSLocalizedString(@"The cache format does not match. Nothing written.", nil));
             return nil;
         }
 
@@ -578,7 +771,7 @@ static BOOL validTriple(NSArray *v) {
             NSArray *target = versions[app.bundleID];
             if (!target) continue;
             if (!validTriple(target)) {
-                if (error) *error = fdError([NSString stringWithFormat:NSLocalizedString(@"Invalid version for %@.", nil), app.bundleID]);
+                if (error) *error = fdErrorCoded(@"E07", 0, [NSString stringWithFormat:NSLocalizedString(@"Invalid version for %@.", nil), app.bundleID]);
                 return nil;
             }
             uint64_t sdk[3] = {[target[0] unsignedLongLongValue], [target[1] unsignedLongLongValue], [target[2] unsignedLongLongValue]};
@@ -594,20 +787,21 @@ static BOOL validTriple(NSArray *v) {
         NSString *work = documentsPath(@"Work");
         NSString *candidatePath = [work stringByAppendingPathComponent:@"candidate.csstore"];
         if (![candidate writeToFile:candidatePath atomically:YES]) {
-            if (error) *error = fdError(NSLocalizedString(@"Could not write the draft copy.", nil));
+            if (error) *error = fdErrorCoded(@"E08", 0, NSLocalizedString(@"Could not write the draft copy.", nil));
             return nil;
         }
         NSError *storeError = nil;
         if (!fdStoreOpens(candidatePath, &storeError)) {
             NSNumber *checksum = storeError.userInfo[@"CalculatedChecksum"];
             if (![checksum isKindOfClass:NSNumber.class] || checksum.unsignedLongLongValue > UINT16_MAX) {
-                if (error) *error = fdError([NSString stringWithFormat:NSLocalizedString(@"Could not compute the checksum (%@ %ld).", nil), storeError.domain, (long)storeError.code]);
+                FDC(_log, @"ck=%ld\n", (long)storeError.code);
+                if (error) *error = fdErrorCoded(@"E09", 0, [NSString stringWithFormat:NSLocalizedString(@"Could not compute the checksum (%@ %ld).", nil), storeError.domain, (long)storeError.code]);
                 return nil;
             }
             uint16_t value = checksum.unsignedShortValue;
             memcpy((uint8_t *)candidate.mutableBytes + 6, &value, sizeof(value));
             if (![candidate writeToFile:candidatePath atomically:YES] || !fdStoreOpens(candidatePath, NULL)) {
-                if (error) *error = fdError(NSLocalizedString(@"The draft is invalid after the checksum fix. Nothing written.", nil));
+                if (error) *error = fdErrorCoded(@"E10", 0, NSLocalizedString(@"The draft is invalid after the checksum fix. Nothing written.", nil));
                 return nil;
             }
         }
@@ -617,14 +811,14 @@ static BOOL validTriple(NSArray *v) {
         const uint8_t *a = original.bytes, *b = candidate.bytes;
         for (NSUInteger i = 0; i < original.length; ++i) {
             if (a[i] != b[i] && ![allowed containsIndex:i]) {
-                if (error) *error = fdError(NSLocalizedString(@"The draft changed bytes outside the allowed fields. Nothing written.", nil));
+                if (error) *error = fdErrorCoded(@"E11", 0, NSLocalizedString(@"The draft changed bytes outside the allowed fields. Nothing written.", nil));
                 return nil;
             }
         }
         NSMutableString *scratch = [NSMutableString string];
         NSArray<FDAppRecord *> *reparsed = parseApps(candidate, scratch);
         if (reparsed.count != apps.count) {
-            if (error) *error = fdError(NSLocalizedString(@"The draft did not parse back correctly. Nothing written.", nil));
+            if (error) *error = fdErrorCoded(@"E12", 0, NSLocalizedString(@"The draft did not parse back correctly. Nothing written.", nil));
             return nil;
         }
 
@@ -654,13 +848,14 @@ static BOOL validTriple(NSArray *v) {
         // Write the live store in place.
         fd = openat(access.dir, access.storeName.fileSystemRepresentation, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
         if (fd < 0) {
-            if (error) *error = fdError([NSString stringWithFormat:NSLocalizedString(@"iOS did not allow opening the cache for writing (errno %d).", nil), errno]);
+            FDC(_log, @"wo=%d\n", errno);
+            if (error) *error = fdErrorCoded(@"E13", 0, [NSString stringWithFormat:NSLocalizedString(@"iOS did not allow opening the cache for writing (errno %d).", nil), errno]);
             return nil;
         }
         struct stat live;
         if (flock(fd, LOCK_EX | LOCK_NB) != 0 || fstat(fd, &live) || live.st_ino != before.st_ino ||
             live.st_size != (off_t)original.length || ![readAll(fd, kMaxStore) isEqualToData:original]) {
-            if (error) *error = fdError(NSLocalizedString(@"lsd just changed or locked the cache. Please try again.", nil));
+            if (error) *error = fdErrorCoded(@"E14", 1, NSLocalizedString(@"lsd just changed or locked the cache. Please try again.", nil));
             return nil;
         }
         BOOL wrote = YES;
@@ -675,11 +870,11 @@ static BOOL validTriple(NSArray *v) {
                 restored = restored && pwriteAll(fd, a + app.sdkOffset, 24, (off_t)app.sdkOffset);
             restored = restored && pwriteAll(fd, a + 6, 2, 6) && fsync(fd) == 0 &&
                 [readAll(fd, kMaxStore) isEqualToData:original];
-            if (error) *error = fdError(restored ? NSLocalizedString(@"The write could not be verified; the original bytes were restored.", nil) :
+            if (error) *error = fdErrorCoded(@"E15", 0, restored ? NSLocalizedString(@"The write could not be verified; the original bytes were restored.", nil) :
                 NSLocalizedString(@"The write failed and could not be restored. A backup is in Documents/Backups.", nil));
             return nil;
         }
-        [_log appendFormat:@"Applied %lu records, inode %llu.\n", (unsigned long)changed.count, (unsigned long long)live.st_ino];
+        FDV(_log, @"Applied, inode %llu.\n", (unsigned long long)live.st_ino); FDC(_log, @"w=%lu\n", (unsigned long)changed.count);
         return [NSString stringWithFormat:NSLocalizedString(@"Wrote and verified %lu app(s):\n%@", nil), (unsigned long)changed.count, summary];
     } @finally {
         if (fd >= 0) close(fd);
@@ -688,7 +883,149 @@ static BOOL validTriple(NSArray *v) {
     }
 }
 
+#pragma mark - Reload without a restart
+
+static NSData *fdReadStoreAt(int dir, NSString *name, struct stat *st) {
+    int fd = openat(dir, name.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return nil;
+    NSData *data = (!fstat(fd, st) && S_ISREG(st->st_mode)) ? readAll(fd, kMaxStore) : nil;
+    close(fd);
+    return data;
+}
+
+/// A lock left behind by a run that died half-way would make every later save of lsd fail.
+static void fdClearStaleLock(int dir, NSString *name, NSMutableString *log) {
+    int fd = openat(dir, name.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return;
+    struct stat st;
+    if (!fstat(fd, &st) && (st.st_flags & UF_IMMUTABLE)) {
+        int result = fchflags(fd, st.st_flags & ~UF_IMMUTABLE);
+        FDC(log, @"lk=%d\n", result ? errno : 0);
+    }
+    close(fd);
+}
+
+- (NSString *)reloadLaunchServices:(NSError **)error {
+    [_lock lock];
+    FDAccess *access = nil;
+    int fd = -1, token = -1;
+    BOOL locked = NO;
+    struct stat before = {0};
+    @try {
+        [_log setString:@""];
+        access = [self openStoreAccess:error];
+        if (!access) return nil;
+        // These markers make lsd rebuild or resync on its next start: never restart it then.
+        for (NSString *marker in @[@"com.apple.launchservices.recreate", @"com.apple.LaunchServices.error",
+                                   @"com.apple.LaunchServices.dirty", @"com.apple.LaunchServices.syncInterrupted"]) {
+            if (faccessat(access.dir, marker.fileSystemRepresentation, F_OK, AT_SYMLINK_NOFOLLOW) == 0) {
+                if (error) *error = fdErrorCoded(@"E16", 2, [NSString stringWithFormat:NSLocalizedString(@"lsd has a pending rebuild (%@). Restart the phone instead.", nil), marker]);
+                return nil;
+            }
+        }
+        NSData *wanted = fdReadStoreAt(access.dir, access.storeName, &before);
+        if (!wanted || !fdStoreOpens(access.storePath, NULL)) {
+            if (error) *error = fdErrorCoded(@"E17", 0, NSLocalizedString(@"The current cache failed the CoreServicesStore check. Nothing written.", nil));
+            return nil;
+        }
+        fd = openat(access.dir, access.storeName.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0 || fchflags(fd, before.st_flags | UF_IMMUTABLE) != 0) {
+            int code = errno;
+            FDC(_log, @"l=%d\n", code);
+            if (error) *error = fdErrorCoded(@"E18", 2, [NSString stringWithFormat:NSLocalizedString(@"iOS did not allow locking the cache (errno %d). Restart the phone instead.", nil), code]);
+            return nil;
+        }
+        locked = YES;
+
+        // The new lsd posts this right after it has loaded its database.
+        int check = 0;
+        if (notify_register_check("com.apple.LaunchServices.database", &token) == NOTIFY_STATUS_OK) notify_check(token, &check);
+        uint32_t posted = notify_post("AppleLanguagePreferencesChangedNotification");
+        FDC(_log, @"np=%u\n", posted);
+
+        BOOL reloaded = NO;
+        CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
+        for (int step = 0; step < 80 && !reloaded; ++step) {      // 8 s
+            usleep(100 * 1000);
+            if (step == 12 || step == 30 || step == 50) {
+                // lsd is started on demand: ask it something so the new one comes up.
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    (void)[UIApplication.sharedApplication canOpenURL:[NSURL URLWithString:@"https://example.com"]];
+                });
+            }
+            if (token >= 0 && notify_check(token, &check) == NOTIFY_STATUS_OK && check) reloaded = YES;
+        }
+        double seconds = CFAbsoluteTimeGetCurrent() - start;
+        fchflags(fd, before.st_flags & ~UF_IMMUTABLE);
+        locked = NO;
+
+        struct stat after = {0};
+        NSData *now = fdReadStoreAt(access.dir, access.storeName, &after);
+        BOOL intact = now && after.st_ino == before.st_ino && [now isEqualToData:wanted];
+        NSMutableArray<NSString *> *strays = [NSMutableArray array];
+        for (NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:access.directory error:nil])
+            if ([name containsString:@"~)"]) [strays addObject:name];
+        FDC(_log, @"rl=%d,%.1f,%d,%d,%lu\n", reloaded, seconds, intact, after.st_ino == before.st_ino, (unsigned long)strays.count);
+        if (!intact) {
+            if (error) *error = fdErrorCoded(@"E19", 2, NSLocalizedString(@"lsd replaced the cache while it was locked, so the change was lost. Apply again and restart the phone.", nil));
+            return nil;
+        }
+        if (!reloaded) {
+            if (error) *error = fdErrorCoded(@"E20", 2, NSLocalizedString(@"lsd did not restart. The change is still on disk: restart the phone to load it.", nil));
+            return nil;
+        }
+        return [NSString stringWithFormat:NSLocalizedString(@"The change was loaded after %.1f s.", nil), seconds];
+    } @finally {
+        if (locked && fd >= 0) fchflags(fd, before.st_flags & ~UF_IMMUTABLE);
+        if (fd >= 0) close(fd);
+        if (token >= 0) notify_cancel(token);
+        [access close];
+        [_lock unlock];
+    }
+}
+
+- (NSString *)backupSignature {
+    NSString *folder = documentsPath(@"Backups");
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    NSFileManager *files = NSFileManager.defaultManager;
+    for (NSString *name in [[files contentsOfDirectoryAtPath:folder error:nil] sortedArrayUsingSelector:@selector(compare:)]) {
+        NSDictionary *attributes = [files attributesOfItemAtPath:[folder stringByAppendingPathComponent:name] error:nil];
+        [parts addObject:[NSString stringWithFormat:@"%@:%llu", name, attributes.fileSize]];
+    }
+    return [parts componentsJoinedByString:@";"];
+}
+
+- (NSDictionary<NSString *, NSArray<NSNumber *> *> *)backupSDKsForContainers:(NSDictionary<NSString *, NSString *> *)containers {
+    NSMutableDictionary<NSString *, NSArray<NSNumber *> *> *lowest = [NSMutableDictionary dictionary];
+    if (!containers.count) return lowest;
+    NSString *folder = documentsPath(@"Backups");
+    NSFileManager *files = NSFileManager.defaultManager;
+    for (NSString *name in [files contentsOfDirectoryAtPath:folder error:nil]) {
+        if (![name hasSuffix:@".csstore"]) continue;
+        @autoreleasepool {
+            NSString *path = [folder stringByAppendingPathComponent:name];
+            NSDictionary *attributes = [files attributesOfItemAtPath:path error:nil];
+            if (attributes.fileSize < 0x64 || attributes.fileSize > kMaxStore) continue;
+            NSData *store = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
+            NSMutableString *scratch = [NSMutableString string];
+            NSArray<FDAppRecord *> *apps = store ? parseApps(store, scratch) : nil;
+            for (FDAppRecord *app in apps) {
+                NSString *container = containers[app.bundleID];
+                if (!container || ![container isEqualToString:app.containerUUID]) continue;
+                NSArray<NSNumber *> *known = lowest[app.bundleID];
+                NSInteger value = app.sdkMajor * 10000 + app.sdkMinor * 100 + app.sdkPatch;
+                NSInteger best = known ? known[0].integerValue * 10000 + known[1].integerValue * 100 + known[2].integerValue : NSIntegerMax;
+                if (value < best) lowest[app.bundleID] = @[@(app.sdkMajor), @(app.sdkMinor), @(app.sdkPatch)];
+            }
+        }
+    }
+    return lowest;
+}
+
++ (BOOL)verbose { return FD_VERBOSE; }
+
 - (NSString *)exportDiagnostics:(NSError **)error {
+    if (!FD_VERBOSE) return @"";      // copies the store and a readable report: developer builds only
     [_lock lock];
     @try {
         [_log setString:@""];
@@ -704,15 +1041,15 @@ static BOOL validTriple(NSArray *v) {
         NSError *openError = nil;
         BOOL valid = store && fdStoreOpens(access.storePath, &openError);
         [access close];
-        [_log appendFormat:@"Store %@: %lu bytes, inode %llu, mode %o, uid %u, CSStore valid %d (%@ %ld)\n",
-            access.storeName, (unsigned long)store.length, (unsigned long long)st.st_ino, st.st_mode, st.st_uid,
-            valid, openError.domain, (long)openError.code];
+        FDV(_log, @"Store %@: inode %llu, mode %o, uid %u (%@)\n",
+            access.storeName, (unsigned long long)st.st_ino, st.st_mode, st.st_uid, openError.domain);
+        FDC(_log, @"s=%lu,%d,%ld\n", (unsigned long)store.length, valid, (long)openError.code);
         NSString *folder = documentsPath(@"Diagnostics");
         if (store) [store writeToFile:[folder stringByAppendingPathComponent:@"store.csstore"] atomically:YES];
         NSArray<FDAppRecord *> *apps = store ? parseApps(store, _log) : nil;
         for (FDAppRecord *app in apps)
-            [_log appendFormat:@"%@\t%@\t%ld.%ld.%ld\t%@\t0x%lx\n", app.bundleID, app.name,
-                (long)app.sdkMajor, (long)app.sdkMinor, (long)app.sdkPatch, app.signer, (unsigned long)app.sdkOffset];
+            FDV(_log, @"%@\t%@\t%ld.%ld.%ld\t%@\t0x%lx\n", app.bundleID, app.name,
+                (long)app.sdkMajor, (long)app.sdkMinor, (long)app.sdkPatch, app.signer, (unsigned long)app.sdkOffset);
         [_log writeToFile:[folder stringByAppendingPathComponent:@"report.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
         return [_log copy];
     } @finally {

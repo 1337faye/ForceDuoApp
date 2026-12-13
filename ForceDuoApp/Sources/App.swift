@@ -1,11 +1,18 @@
 import SwiftUI
 
+/// Developer builds: test output goes to stderr and to Library/fd-report.txt (readable over SSH).
+private func fdReport(_ text: String) {
+    FileHandle.standardError.write(Data(text.utf8))
+    try? text.write(toFile: NSHomeDirectory() + "/Library/fd-report.txt", atomically: true, encoding: .utf8)
+}
+
 @main
 struct ForceDuoApp: App {
     @State private var catalog = AppCatalog()
 
     init() {
-        let args = ProcessInfo.processInfo.arguments
+        // Test switches exist in developer builds only.
+        let args = FDEngine.verbose ? FDArguments() : []
         if args.contains("--fd-rescan") { UserDefaults.standard.removeObject(forKey: "FDStoreDirectory") }
         if let arg = args.first(where: { $0.hasPrefix("--fd-dryrun=") }) {
             let id = String(arg.dropFirst("--fd-dryrun=".count))
@@ -16,7 +23,24 @@ struct ForceDuoApp: App {
                 } catch {
                     text = "FAILED: \(error.localizedDescription)"
                 }
-                FileHandle.standardError.write(Data(("FD_REPORT\n" + text + "\n" + FDEngine.shared.lastLog + "\nEND_FD_REPORT\n").utf8))
+                fdReport((("FD_REPORT\n" + text + "\n" + FDEngine.shared.lastLog + "\nEND_FD_REPORT\n")))
+                exit(0)
+            }
+        }
+        if let arg = args.first(where: { $0.hasPrefix("--fd-apply=") }) {
+            // --fd-apply=<bundle id>=<major>.<minor>.<patch>: real write, developer builds only.
+            let parts = arg.dropFirst("--fd-apply=".count).split(separator: "=")
+            let triple = parts.count == 2 ? parts[1].split(separator: ".").compactMap { Int($0) } : []
+            DispatchQueue.global().async {
+                var text = "FAILED: bad --fd-apply argument"
+                if triple.count == 3 {
+                    do {
+                        text = try FDEngine.shared.applyVersions([String(parts[0]): triple.map { NSNumber(value: $0) }], dryRun: false)
+                    } catch {
+                        text = "FAILED: \(error.localizedDescription)"
+                    }
+                }
+                fdReport("FD_REPORT\n" + text + "\n" + FDEngine.shared.lastLog + "\nEND_FD_REPORT\n")
                 exit(0)
             }
         }
@@ -26,8 +50,16 @@ struct ForceDuoApp: App {
             let handle = FDGrantAccess(path, &method)
             let entries = (try? FileManager.default.contentsOfDirectory(atPath: path).count) ?? -1
             let text = "group=\(FDResolvedAppGroup() ?? "nil") handle=\(handle) method=\(method ?? "-") entries=\(entries)\n" + FDLastGrantDiagnostic()
-            FileHandle.standardError.write(Data(("FD_REPORT\n" + text + "\nEND_FD_REPORT\n").utf8))
+            fdReport((("FD_REPORT\n" + text + "\nEND_FD_REPORT\n")))
             exit(0)
+        }
+        if args.contains("--fd-reloadtest") {
+            DispatchQueue.global().async {
+                let text: String
+                do { text = try FDEngine.shared.reloadLaunchServices() } catch { text = "FAILED: \(error.localizedDescription)" }
+                fdReport((("FD_REPORT\n" + text + "\n" + FDEngine.shared.lastLog + "\nEND_FD_REPORT\n")))
+                exit(0)
+            }
         }
         if args.contains("--fd-dump") {
             DispatchQueue.global().async {
@@ -35,7 +67,7 @@ struct ForceDuoApp: App {
                 do { text = try FDEngine.shared.exportDiagnostics() } catch {
                     text = "FAILED: \(error.localizedDescription)\n\(FDEngine.shared.lastLog)"
                 }
-                FileHandle.standardError.write(Data(("FD_REPORT\n" + text + "\nEND_FD_REPORT\n").utf8))
+                fdReport((("FD_REPORT\n" + text + "\nEND_FD_REPORT\n")))
                 exit(0)
             }
         }
@@ -46,7 +78,7 @@ struct ForceDuoApp: App {
             RootView()
                 .environment(catalog)
                 .task {
-                    let debugRun = ProcessInfo.processInfo.arguments.contains { $0.hasPrefix("--fd-dryrun=") || $0 == "--fd-dump" || $0.hasPrefix("--fd-probe=") }
+                    let debugRun = FDEngine.verbose && FDArguments().contains { $0.hasPrefix("--fd-dryrun=") || $0 == "--fd-dump" || $0 == "--fd-reloadtest" || $0.hasPrefix("--fd-probe=") || $0.hasPrefix("--fd-apply=") }
                     if !debugRun { await catalog.reload() }
                 }
         }
@@ -106,18 +138,25 @@ struct Sidebar: View {
                 LabeledContent("Model", value: FDEngine.deviceModel())
                 LabeledContent("iOS", value: UIDevice.current.systemVersion)
                 LabeledContent("Target SDK", value: SDKVersion.target.description)
-                if let path = catalog.storePath {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Cache LaunchServices").font(.caption).foregroundStyle(.secondary)
-                        Text(path).font(.caption2.monospaced()).textSelection(.enabled)
-                    }
+                NavigationLink("Report for the developer") { LogView() }
+                NavigationLink("Apply without restarting") {
+                    ScrollView { LiveApplySection().padding() }.navigationTitle("Without restarting")
                 }
-                NavigationLink("Technical log") { LogView() }
             }
             Section("Credits") {
                 VStack(alignment: .leading, spacing: 4) {
+                    Text(verbatim: "hotd0g").font(.subheadline.monospaced().weight(.semibold))
+                    Text("Sandbox escape for iOS 15.0 – 27.3 by Simon Münch (lostfnm), licensed under GPL-3.0.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                VStack(alignment: .leading, spacing: 4) {
                     Text(verbatim: "worse_query").font(.subheadline.monospaced().weight(.semibold))
                     Text("Sandbox extension PoC by Taj C (forcequit), licensed under GPL-3.0.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(verbatim: "NeoSpring").font(.subheadline.monospaced().weight(.semibold))
+                    Text(verbatim: "WebKit respring technique by neonmodder123, skadz108 and rooootdev; page from GestaltX / Ketamine (GPL-3.0).")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -137,7 +176,7 @@ struct HeaderCard: View {
                     .foregroundStyle(.tint)
                 VStack(alignment: .leading) {
                     Text("The iOS 27 look for every app").font(.headline)
-                    Text("Force SDK \(SDKVersion.target.description) via LaunchServices").font(.caption).foregroundStyle(.secondary)
+                    Text("Force SDK \(SDKVersion.target.description) for apps built with an older one").font(.caption).foregroundStyle(.secondary)
                 }
             }
             HStack(spacing: 8) {
@@ -175,6 +214,7 @@ struct AppListView: View {
     @Binding var filterBinding: AppFilter?
     @State private var search = ""
     @State private var confirm = false
+    @State private var confirmStuck = false
 
     var body: some View {
         let items = catalog.apps(for: filter, search: search)
@@ -190,7 +230,7 @@ struct AppListView: View {
                 }
             }
             if catalog.loading && catalog.apps.isEmpty {
-                HStack { Spacer(); ProgressView("Reading the app cache…"); Spacer() }
+                HStack { Spacer(); ProgressView("Reading the app list…"); Spacer() }
                     .listRowBackground(Color.clear)
             } else if items.isEmpty {
                 ContentUnavailableView(search.isEmpty ? LocalizedStringKey("No apps") : LocalizedStringKey("No results"),
@@ -203,7 +243,7 @@ struct AppListView: View {
                         AppRow(app: app)
                     }
                 } footer: {
-                    Text("Turn an app on to force SDK \(SDKVersion.target.description). Turn a forced app off to restore its original SDK.")
+                    Text("Turn an app on to force SDK \(SDKVersion.target.description). Turn a forced app off to restore its original SDK. Touch and hold an app that is stuck on SDK \(SDKVersion.target.description) to send it back to the legacy SDK.")
                 }
             }
         }
@@ -216,10 +256,15 @@ struct AppListView: View {
                 Menu {
                     Button("Select all legacy apps", systemImage: "checklist") { catalog.selectAllLegacy() }
                     Button("Deselect all", systemImage: "xmark.circle") { catalog.deselectAll() }
+                    if !catalog.unknownTargetApps.isEmpty {
+                        Button("Revert apps stuck on SDK \(SDKVersion.target.description)…", systemImage: "clock.arrow.circlepath") { confirmStuck = true }
+                    }
                     Divider()
                     Button("Reload", systemImage: "arrow.clockwise") { Task { await catalog.reload() } }
-                    Button("Export diagnostics", systemImage: "stethoscope") {
-                        Task.detached { _ = try? FDEngine.shared.exportDiagnostics() }
+                    if FDEngine.verbose {
+                        Button("Export diagnostics", systemImage: "stethoscope") {
+                            Task.detached { _ = try? FDEngine.shared.exportDiagnostics() }
+                        }
                     }
                 } label: {
                     Image(systemName: "ellipsis")
@@ -227,10 +272,15 @@ struct AppListView: View {
             }
         }
         .safeAreaInset(edge: .bottom) { ApplyBar(confirm: $confirm) }
-        .confirmationDialog("Write to the LaunchServices cache?", isPresented: $confirm, titleVisibility: .visible) {
+        .confirmationDialog("Apply the changes?", isPresented: $confirm, titleVisibility: .visible) {
             Button("Apply \(catalog.pendingChanges.count) changes") { Task { await catalog.apply() } }
         } message: {
-            Text("A copy of the cache is saved to Documents/Backups before writing. Restart the phone afterwards.")
+            Text("A backup is kept inside Force Duo first. Afterwards only the Home Screen is restarted (respring), not the phone.")
+        }
+        .confirmationDialog("Revert apps stuck on SDK \(SDKVersion.target.description)?", isPresented: $confirmStuck, titleVisibility: .visible) {
+            Button("Mark \(catalog.unknownTargetApps.count) apps as legacy") { catalog.markLegacy(catalog.unknownTargetApps) }
+        } message: {
+            Text("Force Duo has no record of these apps, so it cannot tell a forced app from one really built with this SDK. They will be set to SDK \(SDKVersion.legacyFallback.description) on the next Apply. To do this for one app only, touch and hold it in the list.")
         }
         .sensoryFeedback(.success, trigger: catalog.forced)
     }
@@ -253,7 +303,7 @@ struct AppRow: View {
                     Tag(text: Text(status.label), tint: status.tint)
                     if !app.storeSigned { Tag(text: Text("Sideload"), tint: .purple) }
                     if wanted && app.sdk < .target { Tag(text: Text(verbatim: "→ \(SDKVersion.target)"), tint: .green) }
-                    if !wanted && status == .forced { Tag(text: Text("→ original"), tint: .red) }
+                    if !wanted && (status == .forced || status == .revertPending) { Tag(text: Text("→ original"), tint: .red) }
                 }
             }
             Spacer(minLength: 8)
@@ -266,6 +316,14 @@ struct AppRow: View {
         .onTapGesture {
             guard catalog.canToggle(app) else { return }
             catalog.binding(for: app).wrappedValue.toggle()
+        }
+        .contextMenu {
+            if catalog.canMarkLegacy(app) {
+                Button("Revert to legacy SDK", systemImage: "clock.arrow.circlepath") { catalog.markLegacy([app]) }
+            }
+            if catalog.canUnmarkLegacy(app) {
+                Button("Keep SDK \(SDKVersion.target.description)", systemImage: "checkmark.seal") { catalog.unmarkLegacy(app) }
+            }
         }
     }
 }
@@ -334,6 +392,7 @@ struct ApplyBar: View {
 
 struct ResultSheet: View {
     let message: String
+    @Environment(AppCatalog.self) private var catalog
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         NavigationStack {
@@ -342,6 +401,17 @@ struct ResultSheet: View {
                     Label("Done", systemImage: "checkmark.seal.fill")
                         .font(.title2.bold()).foregroundStyle(.green)
                     Text(message).textSelection(.enabled)
+                    if catalog.reloadSucceeded {
+                        Button {
+                            LiveApplySection.respring()
+                        } label: {
+                            Label("Respring", systemImage: "sparkles").font(.headline).frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                    } else {
+                        LiveApplySection()
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding()
@@ -352,16 +422,68 @@ struct ResultSheet: View {
     }
 }
 
+/// Experimental route that avoids the restart: reload lsd, then restart SpringBoard.
+struct LiveApplySection: View {
+    @Environment(AppCatalog.self) private var catalog
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Divider()
+            Text("Without restarting (experimental)").font(.headline)
+            Text("Step 1 loads the change. Step 2 restarts the Home Screen (respring); the phone may briefly show the Lock Screen.")
+                .font(.footnote).foregroundStyle(.secondary)
+            Button {
+                Task { await catalog.reloadLaunchServices() }
+            } label: {
+                if catalog.reloading { ProgressView() } else { Label("1. Load the change", systemImage: "arrow.triangle.2.circlepath") }
+            }
+            .buttonStyle(.bordered)
+            .disabled(catalog.reloading)
+            if let text = catalog.reloadMessage {
+                Text(text).font(.footnote).foregroundStyle(catalog.reloadSucceeded ? .green : .orange).textSelection(.enabled)
+            }
+            Button {
+                LiveApplySection.respring()
+            } label: {
+                Label("2. Respring", systemImage: "sparkles")
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(catalog.reloading)
+        }
+    }
+
+    static func respring() {
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first { $0.activationState == .foregroundActive }
+            ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        guard var host = scene?.windows.first(where: \.isKeyWindow)?.rootViewController ?? scene?.windows.first?.rootViewController else { return }
+        while let presented = host.presentedViewController { host = presented }
+        respring_present(host)
+    }
+}
+
 struct LogView: View {
     @Environment(AppCatalog.self) private var catalog
+    private var report: String {
+        "Force Duo \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") · iOS \(UIDevice.current.systemVersion) · \(FDEngine.deviceModel())\n" + catalog.engineLog
+    }
     var body: some View {
         ScrollView {
-            Text(catalog.engineLog.isEmpty ? String(localized: "No log yet.") : catalog.engineLog)
-                .font(.caption.monospaced())
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding()
+            VStack(alignment: .leading, spacing: 12) {
+                Text("If something does not work, send this text to the developer. It contains short codes only, no personal data.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                Text(catalog.engineLog.isEmpty ? String(localized: "No log yet.") : report)
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding()
         }
-        .navigationTitle("Log")
+        .navigationTitle("Report")
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) { ShareLink(item: report) }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = report }
+            }
+        }
     }
 }
