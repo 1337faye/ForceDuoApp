@@ -42,4 +42,8 @@ NSDictionary *hd_identity(void);
 NSDictionary *hd_fid_grant(NSString *path);     // LocalStorage route, fid=<inode>
 NSDictionary *hd_photos_grant(NSString *path);  // PhotosFileProvider route, relative traversal
 
+// Force Duo modification: carrier fallback when iCloud Drive is off (see FPCarrier).
+extern BOOL hd_force_local_carrier;
+extern NSString *hd_carrier_source;
+
 #endif /* Hotd0gShim_h */

@@ -2,12 +2,12 @@
 Force iPhone Duo's application use latest SDK to adaptive and supports iPhone Duo, normally it just fall back to iPad UI
 
 > [!NOTE]
-> **Version 2.0** adds [hotd0g](#credit) (sandbox escape for iOS 15.0 – 27.3 RC), so Force Duo now works on **iOS 27.3 beta 2 and later, up to 27.3 RC**.
+> **Version 2.1**: works without iCloud Drive. **Version 2.0** added [hotd0g](#credit) (sandbox escape for iOS 15.0 – 27.3 RC), so Force Duo now works on **iOS 27.3 beta 2 and later, up to 27.3 RC**.
 > worse_query (patched in 27.3 beta 2) is kept as a fallback for older builds.
 
 # Install
-Download `ForceDuo-2.0-unsigned.ipa` from Releases and sign it with Sideloadly, AltStore, SideStore or any other tool.
-- hotd0g forges its request from an iCloud Drive item, so **iCloud Drive must be on** (the folder `iCloud Drive` must exist). Without it only the worse_query fallback is left.
+Download `ForceDuo-2.1-unsigned.ipa` from Releases and sign it with Sideloadly, AltStore, SideStore or any other tool.
+- iCloud Drive is **not** required: hotd0g forges its request from an iCloud Drive item when there is one. If there is none, or siriactionsd refuses it, Force Duo switches to a hidden file in its own Documents folder automatically.
 
 # Story
 

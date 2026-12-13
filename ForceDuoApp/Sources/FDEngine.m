@@ -636,7 +636,9 @@ static NSArray<NSString *> *mappedStoreDirectories(NSMutableString *log) {
     }
     for (NSString *root in @[@"/private/var/mobile/Containers/Data/InternalDaemon",
                               @"/private/var/containers/Data/System"]) {
-        int64_t token = FDGrantAccess(root, NULL);
+        NSString *rootMethod = nil;
+        int64_t token = FDGrantAccess(root, &rootMethod);
+        FDC(_log, @"rm=%@\n", rootMethod ?: @"-");
         NSError *listError = nil;
         NSArray<NSString *> *names = [NSFileManager.defaultManager contentsOfDirectoryAtPath:root error:&listError];
         FDReleaseGrant(token);
