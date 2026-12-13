@@ -261,9 +261,11 @@ struct AppListView: View {
                     }
                     Divider()
                     Button("Reload", systemImage: "arrow.clockwise") { Task { await catalog.reload() } }
-                    if FDEngine.verbose {
-                        Button("Export diagnostics", systemImage: "stethoscope") {
-                            Task.detached { _ = try? FDEngine.shared.exportDiagnostics() }
+                    Button("Export diagnostics", systemImage: "stethoscope") {
+                        Task {
+                            let text = (try? await Task.detached { try FDEngine.shared.exportDiagnostics() }.value)
+                                ?? FDEngine.shared.lastLog
+                            catalog.resultMessage = String(localized: "Diagnostics were written to Documents/Diagnostics.") + "\n\n" + (text ?? "")
                         }
                     }
                 } label: {
